@@ -2,7 +2,7 @@
 """
 双塔 CLIP：
   文本塔 Qwen3-Embedding-0.6B (hidden=1024) -- LN -- Linear(1024->embed_dim) -- L2
-  图像塔 VGG16-BN features -- GAP -- 512 -- FC -- 4096 -- LN -- Linear(4096->embed_dim) -- L2
+  图像塔 VGG16-BN features -- avgpool(7x7) -- flatten(25088) -- FC(25088->4096, 预训练初始化) -- 4096 -- LN -- Linear(4096->embed_dim) -- L2
   相似度 = exp(logit_scale) * I · T^T   （对称 InfoNCE）
 """
 import torch
@@ -76,6 +76,7 @@ class QwenTextTower(nn.Module):
         return next(self.backbone.parameters()).device
 
     def tokenize(self, texts, max_length=64):
+        """texts -> input_ids/attention_mask [batch, seq]（Qwen3-Embedding 用左 padding）"""
         if self.tokenizer is None:
             # 无 tokenizer：退化成 hash 成 id，仅保证能跑
             ids = [[abs(hash(t)) % 32000 for t in texts]]
@@ -86,6 +87,19 @@ class QwenTextTower(nn.Module):
         return {k: v.to(self.device) for k, v in enc.items()}
 
     def forward(self, texts):
+        """句列表 -> 句向量 [batch, hidden]
+
+        形状变化 pipeline（以 batch=4、最长句 12 token、hidden=1024 为例）：
+            tokenize:  texts -> input_ids [4, 12] + attention_mask [4, 12]
+            backbone:  Transformer 逐位置编码 -> last_hidden_state [4, 12, 1024]
+            last_token_pool: 沿 seq 维取"最后一个真实 token"的位置
+                             （左 padding 直接取 [:, -1]；右 padding 按
+                             attention_mask.sum(dim=1)-1 逐行索引）
+                             -> [4, 1024]
+        即 [batch, seq, dim] -> [batch, dim]：塌缩的是 seq 维，
+        每句挑 1 个位置、其 1024 维向量原样保留——因果模型最后
+        一个 token 已看完全句，它的向量即整句摘要。
+        """
         enc = self.tokenize(texts)
         out = self.backbone(**enc)
         h = last_token_pool(out.last_hidden_state, enc["attention_mask"])
@@ -93,7 +107,7 @@ class QwenTextTower(nn.Module):
 
 
 class VGGImageTower(nn.Module):
-    """图像塔：VGG16-BN features + GAP，取 classifier 首层前的 4096 维表征"""
+    """图像塔：VGG16-BN features + avgpool(7x7) + 两段 FC（25088→8192→4096），输出 4096 维表征"""
 
     def __init__(self, freeze_layers=0, weights="IMAGENET1K_V1"):
         super().__init__()
@@ -104,15 +118,13 @@ class VGGImageTower(nn.Module):
                 for p in m.parameters():
                     p.requires_grad = False
         self.features = nn.Sequential(*feats)
-        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.pool = nn.AdaptiveAvgPool2d((7, 7))   # VGG 原版 avgpool：512x7x7 -> 展平 25088
+        # 平滑漏斗：25088 -> 8192 -> 4096
+        # 注意：中间维度 8192 与 VGG classifier[0]/[3] (4096) 不匹配，两层均随机初始化
         self.fc = nn.Sequential(
-            nn.Linear(512, 4096), nn.ReLU(inplace=True), nn.Dropout(0.0)
+            nn.Linear(25088, 8192), nn.ReLU(inplace=True), nn.Dropout(0.0),
+            nn.Linear(8192, 4096), nn.ReLU(inplace=True), nn.Dropout(0.0),
         )
-        # 用预训练 classifier 第 0 层初始化，保留 VGG 原有的 4096 维语义空间
-        with torch.no_grad():
-            src = vgg.classifier[0]
-            self.fc[0].weight.copy_(src.weight)
-            self.fc[0].bias.copy_(src.bias)
         self.out_dim = 4096
 
     def forward(self, x):

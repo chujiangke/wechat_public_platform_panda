@@ -54,7 +54,7 @@ IMAGENET_STD = [0.229, 0.224, 0.225]
 
 
 class To3Channel(object):
-    """Fashion-MNIST 是 1×28×28，复制成 3×28×28 喂 VGG"""
+    """输入必须是 ToTensor 之后的 [1,H,W] Tensor，复制成 [3,H,W] 喂 VGG"""
 
     def __call__(self, img):
         return img.repeat(3, 1, 1)
@@ -62,17 +62,17 @@ class To3Channel(object):
 
 def get_transforms():
     train_tf = transforms.Compose([
-        To3Channel(),
-        transforms.RandomResizedCrop(224, scale=(0.7, 1.0)),  # 28 -> 224，必加增强
+        transforms.ToTensor(),                                # PIL -> [1,28,28] float
+        To3Channel(),                                         # -> [3,28,28]
+        transforms.RandomResizedCrop(224, scale=(0.7, 1.0)),  # 必加增强
         transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
         transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
     ])
     test_tf = transforms.Compose([
+        transforms.ToTensor(),
         To3Channel(),
         transforms.Resize(224),
         transforms.CenterCrop(224),
-        transforms.ToTensor(),
         transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
     ])
     return train_tf, test_tf

@@ -6,6 +6,7 @@
 """
 import os
 import json
+import time
 import argparse
 import random
 
@@ -56,20 +57,37 @@ def evaluate(model, loader, device):
 
 
 def build_optimizer(model, lr, text_lr_scale):
-    text_params = list(model.text_tower.backbone.parameters()) + list(model.text_proj.parameters())
-    text_ids = {id(p) for p in text_params}
+    """参数分组优化器：文本侧 lr*text_lr_scale（保护 Qwen 预训练语义），图像侧 lr，温度 lr。
+
+    - 只收集 requires_grad 的参数：--freeze-text / freeze_vgg_layers 冻结的参数不进优化器，
+      不占梯度与 AdamW 动量显存。
+    - named_ids + id 去重兜底 rest 组：未来新增模块若未显式分组也不会漏更新，
+      且保证任何参数只属于一个组（避免 AdamW "参数出现在多个组" 报错）。
+    """
+    # 文本侧：Qwen 主干 + 文本投影层（LayerNorm+Linear）
+    text_params = [p for p in model.text_tower.backbone.parameters() if p.requires_grad] \
+        + [p for p in model.text_proj.parameters() if p.requires_grad]
+    # 图像侧：VGG 塔（features+FC）+ 图像投影层
+    image_params = [p for p in model.image_tower.parameters() if p.requires_grad] \
+        + [p for p in model.image_proj.parameters() if p.requires_grad]
+    # 已分组参数的 id 集合，供兜底做差集去重
+    named_ids = {id(p) for p in text_params + image_params + [model.logit_scale]}
+    # 兜底：不属于任何已命名组的参数（按 id 去重，防止重复分组）
+    rest, seen = [], set()
+    for p in model.parameters():
+        pid = id(p)
+        if p.requires_grad and pid not in named_ids and pid not in seen:
+            rest.append(p)
+            seen.add(pid)
     groups = [
-        {"params": [p for p in text_params if p.requires_grad], "lr": lr * text_lr_scale, "name": "text"},
-        {"params": list(model.image_tower.parameters()) + list(model.image_proj.parameters()),
-         "lr": lr, "name": "image"},
+        # 差异化学习率：预训练大模型用 1/10 lr 微调，防止破坏语义空间
+        {"params": text_params, "lr": lr * text_lr_scale, "name": "text"},
+        {"params": image_params, "lr": lr, "name": "image"},
         {"params": [model.logit_scale], "lr": lr, "name": "logit_scale"},
     ]
-    # 兜底：任何没被分组的参数
-    rest = [p for p in model.parameters() if id(p) not in text_ids and p.requires_grad]
-    named = {id(p) for g in groups for p in g["params"]}
-    rest += [p for p in model.parameters() if id(p) not in named and p.requires_grad]
     if rest:
         groups.append({"params": rest, "lr": lr, "name": "rest"})
+    # 所有组共享 AdamW 与 weight_decay，仅学习率不同
     return AdamW(groups, weight_decay=1e-4)
 
 
@@ -92,6 +110,7 @@ def main():
     ap.add_argument("--qwen-local", type=str, default=None, help="本地权重目录，离线时用")
     ap.add_argument("--limit-train", type=int, default=None)
     ap.add_argument("--num-workers", type=int, default=2)
+    ap.add_argument("--log-interval", type=int, default=50, help="训练进度打印间隔（步）")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -131,10 +150,14 @@ def main():
     best = {"val_zero_shot_acc": -1.0, "epoch": -1}
 
     step = 0
+    train_start = time.time()
     for epoch in range(1, args.epochs + 1):
         model.train()
         running, seen = 0.0, 0
-        for imgs, labels in train_loader:
+        n_batches = len(train_loader)
+        epoch_t0 = time.time()
+        print(f"== Epoch {epoch}/{args.epochs} 开始：{n_batches} 步 x batch {args.batch_size} ==", flush=True)
+        for batch_idx, (imgs, labels) in enumerate(train_loader, start=1):
             # 关键：每张图的文本必须是它自己的类别，且随机抽模板
             offset = (torch.arange(imgs.size(0)) * 7 + step) % n_templates
             texts = [text_pool[int(l.item()) * n_templates + int(o)]
@@ -163,13 +186,26 @@ def main():
             seen += imgs.size(0)
             step += 1
 
+            # 进度提示：步进度、当前 loss、学习率、吞吐与 ETA
+            if batch_idx % args.log_interval == 0 or batch_idx == n_batches:
+                lr_now = next(g["lr"] for g in optimizer.param_groups if g.get("name") == "image")
+                elapsed = time.time() - epoch_t0
+                speed = seen / max(elapsed, 1e-6)
+                eta_min = elapsed / batch_idx * (n_batches - batch_idx) / 60
+                print(f"  [{batch_idx:4d}/{n_batches}] "
+                      f"loss {loss.item():.4f} | avg {running / max(seen, 1):.4f} "
+                      f"| lr {lr_now:.2e} | {speed:.0f} img/s | 本轮剩 {eta_min:.0f}min",
+                      flush=True)
+
+        epoch_min = (time.time() - epoch_t0) / 60
         val = evaluate(model, test_loader, device)
         rec = {"epoch": epoch, "train_loss": round(running / max(seen, 1), 4), **val}
         logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
         logf.flush()
-        print(f"Epoch {epoch:3d}/{args.epochs} | loss {rec['train_loss']:.4f} "
+        print(f"Epoch {epoch:3d}/{args.epochs} 完成（用时 {epoch_min:.1f}min，已训练 {(time.time() - train_start) / 60:.1f}min）"
+              f" | loss {rec['train_loss']:.4f} "
               f"| zero_shot_acc {val['zero_shot_acc']:.4f} | gap {val['gap']:.4f} "
-              f"| tau {val['temperature']:.2f}")
+              f"| tau {val['temperature']:.2f}", flush=True)
 
         torch.save({"epoch": epoch, "model": model.state_dict(), "args": vars(args),
                     "val": val}, os.path.join(args.out_dir, "last.pt"))
