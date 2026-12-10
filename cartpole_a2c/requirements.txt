@@ -1,0 +1,6 @@
+torch>=2.0
+gymnasium>=0.29
+gymnasium[classic-control]  # 含 pygame，用于 GIF 渲染
+numpy>=1.24
+matplotlib>=3.7
+Pillow>=10.0
