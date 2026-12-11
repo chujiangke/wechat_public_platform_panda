@@ -1,7 +1,0 @@
-torch>=2.0
-torchvision>=0.15
-numpy
-transformers>=4.51
-Pillow
-matplotlib
-tqdm
